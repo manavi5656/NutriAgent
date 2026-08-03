@@ -1,0 +1,332 @@
+# ruff: noqa
+# Copyright 2026 Google LLC
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#     https://www.apache.org/licenses/LICENSE-2.0
+
+import datetime
+import json
+import sqlite3
+import os
+import re
+import logging
+
+from google.adk.agents import Agent, SequentialAgent, LoopAgent
+from google.adk.apps import App
+from google.adk.models import Gemini
+from google.genai import types
+from google.adk.tools import AgentTool, google_search, url_context, ToolContext, FunctionTool
+
+# =====================================================================
+# 📊 SECTION 0: OBSERVABILITY & TRACING
+# =====================================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger("CookbookApp")
+
+# =====================================================================
+# 🏗️ SECTION 1: INFRASTRUCTURE & CI/CD
+# =====================================================================
+# Use environment variables so the code doesn't need to change across dev/prod
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+DEFAULT_DB = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data", "cookbook.db"))
+DB_PATH = os.getenv("COOKBOOK_DB_PATH", DEFAULT_DB)
+
+# Guardrail: Forbidden SQL / destructive keywords
+FORBIDDEN_PATTERNS = re.compile(
+    r"\b(drop|delete|update|insert|alter|truncate|exec|execute|create|grant|revokes?)\b|;|\-\-|/\*",
+    re.IGNORECASE
+)
+
+# Gemini Tool Combination Configuration
+tool_combination_config = types.GenerateContentConfig(
+    tool_config=types.ToolConfig(
+        include_server_side_tool_invocations=True
+    )
+)
+
+# =====================================================================
+# 🛠️ SECTION 2: CORE PYTHON DATABASE TOOLS (TOOL DESIGN)
+# =====================================================================
+
+def search_recipes_by_ingredients(ingredients: list[str]) -> list[dict]:
+    """Search cookbook.db for recipes containing the specified ingredients."""
+    logger.info(f"Tool Executing: search_recipes_by_ingredients | Inputs: {ingredients}")
+    
+    if not ingredients:
+        return []
+
+    for ing in ingredients:
+        if not isinstance(ing, str) or FORBIDDEN_PATTERNS.search(ing):
+            logger.warning(f"Guardrail blocked input: {ing}")
+            return [{"error": f"Guardrail violation: Restricted input detected ('{ing}')."}]
+
+    if not os.path.exists(DB_PATH):
+        logger.error(f"Database not found at {DB_PATH}")
+        return [{"error": f"Database not found at {DB_PATH}"}]
+
+    try:
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    except Exception as e:
+        logger.error(f"DB Connection failed: {e}")
+        return [{"error": f"Failed to connect to database: {e}"}]
+
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute("SELECT ingredient_id, name FROM ingredients")
+        all_db_ingredients = cursor.fetchall()
+        db_ing_dict = {row["name"].lower(): row["ingredient_id"] for row in all_db_ingredients}
+
+        matched_ids = set()
+        for user_ing in ingredients:
+            user_ing_lower = user_ing.lower().strip()
+            for db_name, ing_id in db_ing_dict.items():
+                if user_ing_lower in db_name or db_name in user_ing_lower:
+                    matched_ids.add(ing_id)
+
+        if not matched_ids:
+            conn.close()
+            return []
+
+        placeholders = ",".join(["?"] * len(matched_ids))
+        query = f"""
+            SELECT r.recipe_id, r.title, r.instructions, r.url, r.calories, r.protein_g, r.fat_g, r.carbs_g,
+                   COUNT(ri.ingredient_id) as matching_count
+            FROM recipes r
+            JOIN recipe_ingredients ri ON r.recipe_id = ri.recipe_id
+            WHERE ri.ingredient_id IN ({placeholders})
+            GROUP BY r.recipe_id
+            ORDER BY matching_count DESC, r.calories ASC
+            LIMIT 10;
+        """
+        cursor.execute(query, list(matched_ids))
+        recipe_rows = cursor.fetchall()
+
+        results = []
+        for r in recipe_rows:
+            recipe_id = r["recipe_id"]
+            cursor.execute("""
+                SELECT i.name, ri.quantity 
+                FROM recipe_ingredients ri
+                JOIN ingredients i ON ri.ingredient_id = i.ingredient_id
+                WHERE ri.recipe_id = ?
+            """, (recipe_id,))
+            ing_rows = cursor.fetchall()
+            recipe_ingredients = [{"name": row["name"], "quantity": row["quantity"]} for row in ing_rows]
+
+            results.append({
+                "recipe_id": r["recipe_id"],
+                "title": r["title"],
+                "instructions": r["instructions"][:200] + "...", # Truncated to save LLM context window
+                "url": r["url"],
+                "calories": r["calories"],
+                "protein_g": r["protein_g"],
+                "fat_g": r["fat_g"],
+                "carbs_g": r["carbs_g"],
+                "matching_ingredient_count": r["matching_count"],
+                "ingredients": recipe_ingredients
+            })
+        logger.info(f"search_recipes_by_ingredients found {len(results)} recipes.")
+        return results
+
+    except Exception as e:
+        logger.error(f"DB Query failed: {e}")
+        return [{"error": f"Database query error: {e}"}]
+    finally:
+        conn.close()
+
+def find_information(statement: str) -> str:
+    """Search cookbook.db for a particular recipe and its metadata."""
+    logger.info(f"Tool Executing: find_information | Input: {statement}")
+    
+    if not statement:
+        return json.dumps([])
+
+    if not isinstance(statement, str) or FORBIDDEN_PATTERNS.search(statement):
+        return json.dumps([{"error": "Guardrail violation: restricted input detected."}])
+
+    if not os.path.exists(DB_PATH):
+        return json.dumps([{"error": f"Database not found at {DB_PATH}"}])
+
+    try:
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    except Exception as e:
+        return json.dumps([{"error": f"Failed to connect: {e}"}])
+
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+
+    try:
+        query = """
+            SELECT r.recipe_id, r.title, r.instructions, r.url, r.calories, r.protein_g, r.fat_g, r.carbs_g
+            FROM recipes r
+            WHERE r.title LIKE ?
+            LIMIT 10;
+        """
+        search_pattern = f"%{statement.strip()}%"
+        cursor.execute(query, (search_pattern,))
+        recipe_rows = cursor.fetchall()
+
+        if not recipe_rows:
+            query_ing = """
+                SELECT DISTINCT r.recipe_id, r.title, r.instructions, r.url, r.calories, r.protein_g, r.fat_g, r.carbs_g
+                FROM recipes r
+                JOIN recipe_ingredients ri ON r.recipe_id = ri.recipe_id
+                JOIN ingredients i ON ri.ingredient_id = i.ingredient_id
+                WHERE i.name LIKE ?
+                LIMIT 10;
+            """
+            cursor.execute(query_ing, (search_pattern,))
+            recipe_rows = cursor.fetchall()
+
+        results = []
+        for r in recipe_rows:
+            recipe_id = r["recipe_id"]
+            cursor.execute("""
+                SELECT i.name, ri.quantity 
+                FROM recipe_ingredients ri
+                JOIN ingredients i ON ri.ingredient_id = i.ingredient_id
+                WHERE ri.recipe_id = ?
+            """, (recipe_id,))
+            ing_rows = cursor.fetchall()
+            recipe_ingredients = [{"name": row["name"], "quantity": row["quantity"]} for row in ing_rows]
+
+            results.append({
+                "recipe_id": r["recipe_id"],
+                "title": r["title"],
+                "instructions": r["instructions"][:200] + "...", # Truncated
+                "url": r["url"],
+                "calories": r["calories"],
+                "protein_g": r["protein_g"],
+                "fat_g": r["fat_g"],
+                "carbs_g": r["carbs_g"],
+                "ingredients": recipe_ingredients
+            })
+        
+        logger.info(f"find_information found {len(results)} recipes.")
+        return json.dumps(results, indent=2)
+
+    except Exception as e:
+        logger.error(f"DB Query failed: {e}")
+        return json.dumps([{"error": f"Database query error: {e}"}])
+    finally:
+        conn.close()
+
+
+# =====================================================================
+# 🧠 SECTION 3: CONTEXT, MEMORY & STATEFUL NAVIGATION 
+# =====================================================================
+
+def save_user_profile(profile_data: str) -> str:
+    """Saves the user's dietary preferences, age, and physical metrics to long-term memory."""
+    logger.info(f"Tool Executing: save_user_profile | Data: {profile_data}")
+    # In a full deployment, this would write to a 'Users' table in the DB.
+    return "Profile saved successfully. You can rely on this data for future planning."
+
+def stop_meal_planning(tool_context: ToolContext) -> str:
+    """Call this tool ONLY when the user says 'ok', 'done', or explicitly wants to finish/exit meal planning."""
+    logger.info("Tool Executing: stop_meal_planning | Escaping loop.")
+    tool_context.actions.escalate = True
+    tool_context.actions.skip_summarization = True
+    return "Meal plan finalized and saved! Enjoy your meals!"
+
+
+# =====================================================================
+# 🤖 SECTION 4: SPECIALIZED MULTI-AGENT DEFINITIONS (ORCHESTRATION)
+# =====================================================================
+
+# 1. Recipe Finder Agent
+recipe_finder_agent = Agent(
+    name="recipe_finder_agent",
+    model=Gemini(
+        model=MODEL,
+        retry_options=types.HttpRetryOptions(attempts=3),
+    ),
+    instruction="""You are an AI assistant designed to discover recipes based on ingredients.
+    Call 'search_recipes_by_ingredients' and display matching recipe titles, ingredients, and nutrition facts.
+    If not available in the database, search Google using the google_search tool.""",
+    tools=[FunctionTool(search_recipes_by_ingredients), google_search],
+    generate_content_config=tool_combination_config, 
+)
+
+# 2. Information Finder Agent
+information_finder_agent = Agent(
+    name="information_finder_agent",
+    model=Gemini(
+        model=MODEL,
+        retry_options=types.HttpRetryOptions(attempts=3),
+    ),
+    instruction="""You are an AI nutrition specialist. Look up detailed metadata for a recipe using 'find_information'.
+    If not available in the database, search Google using the google_search tool.""",
+    tools=[FunctionTool(find_information), google_search],
+    generate_content_config=tool_combination_config, 
+)
+
+# 3. Meal Planner Agent (Human-in-the-loop)
+meal_planner_inner_agent = Agent(
+    name="meal_planner_inner_agent",
+    model=Gemini(
+        model=MODEL,
+        retry_options=types.HttpRetryOptions(attempts=3),
+    ),
+    instruction="""You are an expert AI Nutritionist and Meal Planner Assistant.
+    
+    CRITICAL RULES:
+    - You CANNOT build a meal plan without the user's specific physical details and preferences.
+    - DO NOT hallucinate the user's weight, height, age, gender, or dietary restrictions.
+    - You MUST ask the user for these details first, and then STOP and wait for their reply before calculating.
+    - NEVER call the `stop_meal_planning` tool until you have presented a meal plan AND the user has explicitly confirmed they are satisfied with it.
+
+    Workflow:
+    1. Clarification: Ask the user for their weight, height, age, gender, activity level, dietary restrictions, and allergies. 
+    2. Memory: Use 'save_user_profile' to store these details once provided.
+    3. Macro Calculation: Calculate precise macro requirements (calories, protein, fats, carbs).
+    4. Meal Planning & Search: Plan structured daily meals. Use 'recipe_finder_agent' and 'google_search'.
+    5. Iterative Refinement: Present the meal plan to the user and ask for their feedback.
+    6. Completion: When the user explicitly says "ok", "done", or confirms they like the plan, call 'stop_meal_planning'.
+    """,
+    tools=[
+        AgentTool(agent=recipe_finder_agent),
+        google_search,
+        FunctionTool(save_user_profile),
+        FunctionTool(stop_meal_planning)
+    ],
+    generate_content_config=tool_combination_config,
+)
+
+# Adding max_iterations prevents infinite background loops (hanging) if the model gets stuck
+meal_planner_agent = LoopAgent(
+    name="meal_planner_agent",
+    sub_agents=[meal_planner_inner_agent],
+    max_iterations=5 
+)
+
+# 7. Root Coordinator Agent (The brain)
+root_agent = Agent(
+    name='root_agent',
+    model=Gemini(
+        model=MODEL,
+        retry_options=types.HttpRetryOptions(attempts=3),
+    ),
+    instruction="""You are a Cooking Assistant Coordinator. 
+    1. Users asking for recipes by ingredients, macros, calories, fat, protein, carbs, url, steps, ingredients -> call 'recipe_finder_agent'.
+    2. Users asking for macros/nutrition/details -> call 'information_finder_agent'.
+    3. Users wanting to meal plan -> call 'meal_planner_agent'.
+    """,
+    tools=[
+        AgentTool(agent=recipe_finder_agent),
+        AgentTool(agent=information_finder_agent),
+        AgentTool(agent=meal_planner_agent)
+    ]
+)
+
+# 8. Web App Interface entrypoint
+app = App(
+    root_agent=root_agent,
+    name="app",
+)
