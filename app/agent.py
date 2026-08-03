@@ -11,6 +11,7 @@ import sqlite3
 import os
 import re
 import logging
+from pydantic import BaseModel, Field
 
 from google.adk.agents import Agent, SequentialAgent, LoopAgent
 from google.adk.apps import App
@@ -21,6 +22,7 @@ from google.adk.tools import AgentTool, google_search, url_context, ToolContext,
 # =====================================================================
 # 📊 SECTION 0: OBSERVABILITY & TRACING
 # =====================================================================
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
@@ -30,6 +32,7 @@ logger = logging.getLogger("CookbookApp")
 # =====================================================================
 # 🏗️ SECTION 1: INFRASTRUCTURE & CI/CD
 # =====================================================================
+
 # Use environment variables so the code doesn't need to change across dev/prod
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 DEFAULT_DB = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data", "cookbook.db"))
@@ -52,27 +55,57 @@ tool_combination_config = types.GenerateContentConfig(
 # 🛠️ SECTION 2: CORE PYTHON DATABASE TOOLS (TOOL DESIGN)
 # =====================================================================
 
-def search_recipes_by_ingredients(ingredients: list[str]) -> list[dict]:
-    """Search cookbook.db for recipes containing the specified ingredients."""
+# Define explicit Pydantic models for strict schema validation
+class RecipeSearchRequest(BaseModel):
+    ingredients: list[str] = Field(
+        ..., 
+        description="A list of ingredient names to search for in the database. Example: ['chicken', 'garlic', 'spinach']."
+    )
+
+class FindInformationRequest(BaseModel):
+    statement: str = Field(
+        ..., 
+        description="A search statement, keyword, or recipe title to query metadata for (e.g., 'Spaghetti Bolognese' or 'high protein')."
+    )
+
+class UserProfileRequest(BaseModel):
+    profile_data: str = Field(
+        ..., 
+        description="A JSON-formatted string containing the user's dietary preferences, restrictions, age, gender, weight, and height."
+    )
+
+def search_recipes_by_ingredients(request: RecipeSearchRequest) -> list[dict]:
+    """
+    Search cookbook.db for recipes containing the specified ingredients.
+
+    Args:
+        request (RecipeSearchRequest): An object containing the list of ingredients to search for.
+
+    Returns:
+        list[dict]: A list of dictionaries, each containing recipe details (title, nutrition, instructions).
+                    If an error occurs, returns a list with a single dictionary containing an 'error' key 
+                    with instructions for the LLM on how to recover.
+    """
+    ingredients = request.ingredients
     logger.info(f"Tool Executing: search_recipes_by_ingredients | Inputs: {ingredients}")
-    
+
     if not ingredients:
         return []
 
     for ing in ingredients:
         if not isinstance(ing, str) or FORBIDDEN_PATTERNS.search(ing):
             logger.warning(f"Guardrail blocked input: {ing}")
-            return [{"error": f"Guardrail violation: Restricted input detected ('{ing}')."}]
+            return [{"error": f"Guardrail violation: Restricted input detected ('{ing}'). LLM Instruction: Please rephrase your search using standard ingredient names and remove any special characters or code terminology."}]
 
     if not os.path.exists(DB_PATH):
         logger.error(f"Database not found at {DB_PATH}")
-        return [{"error": f"Database not found at {DB_PATH}"}]
+        return [{"error": f"Database not found. LLM Instruction: Please inform the user that the recipe database is currently offline and you cannot retrieve local recipes at this moment. Offer to search the web instead."}]
 
     try:
         conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
     except Exception as e:
         logger.error(f"DB Connection failed: {e}")
-        return [{"error": f"Failed to connect to database: {e}"}]
+        return [{"error": f"Failed to connect to database: {e}. LLM Instruction: Please inform the user of a temporary system outage and suggest trying again later."}]
 
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
@@ -91,7 +124,7 @@ def search_recipes_by_ingredients(ingredients: list[str]) -> list[dict]:
 
         if not matched_ids:
             conn.close()
-            return []
+            return [{"error": "No matching ingredients found in the database. LLM Instruction: Please ask the user to provide alternative ingredients, or offer to use the google_search tool to find recipes online."}]
 
         placeholders = ",".join(["?"] * len(matched_ids))
         query = f"""
@@ -131,32 +164,44 @@ def search_recipes_by_ingredients(ingredients: list[str]) -> list[dict]:
                 "matching_ingredient_count": r["matching_count"],
                 "ingredients": recipe_ingredients
             })
+
         logger.info(f"search_recipes_by_ingredients found {len(results)} recipes.")
         return results
 
     except Exception as e:
         logger.error(f"DB Query failed: {e}")
-        return [{"error": f"Database query error: {e}"}]
+        return [{"error": f"Database query error: {e}. LLM Instruction: The search failed due to an internal error. Please try simplifying the ingredient list or search for one ingredient at a time."}]
     finally:
         conn.close()
 
-def find_information(statement: str) -> str:
-    """Search cookbook.db for a particular recipe and its metadata."""
+
+def find_information(request: FindInformationRequest) -> str:
+    """
+    Search cookbook.db for a particular recipe and its metadata.
+
+    Args:
+        request (FindInformationRequest): An object containing the search statement.
+
+    Returns:
+        str: A JSON string representing a list of matching recipes. If an error occurs,
+             returns a JSON string containing an error message and LLM recovery instructions.
+    """
+    statement = request.statement
     logger.info(f"Tool Executing: find_information | Input: {statement}")
-    
+
     if not statement:
         return json.dumps([])
 
     if not isinstance(statement, str) or FORBIDDEN_PATTERNS.search(statement):
-        return json.dumps([{"error": "Guardrail violation: restricted input detected."}])
+        return json.dumps([{"error": "Guardrail violation: restricted input detected. LLM Instruction: Please rewrite your query without using any database or code terminology."}])
 
     if not os.path.exists(DB_PATH):
-        return json.dumps([{"error": f"Database not found at {DB_PATH}"}])
+        return json.dumps([{"error": f"Database not found. LLM Instruction: Please inform the user that local data is unavailable and offer to perform a web search."}])
 
     try:
         conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
     except Exception as e:
-        return json.dumps([{"error": f"Failed to connect: {e}"}])
+        return json.dumps([{"error": f"Failed to connect: {e}. LLM Instruction: Please let the user know the database is currently unreachable."}])
 
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
@@ -184,6 +229,9 @@ def find_information(statement: str) -> str:
             cursor.execute(query_ing, (search_pattern,))
             recipe_rows = cursor.fetchall()
 
+        if not recipe_rows:
+            return json.dumps([{"error": "No matching information found. LLM Instruction: Tell the user that no records matched their search. Ask them to verify spelling or broaden their search terms."}])
+
         results = []
         for r in recipe_rows:
             recipe_id = r["recipe_id"]
@@ -207,34 +255,53 @@ def find_information(statement: str) -> str:
                 "carbs_g": r["carbs_g"],
                 "ingredients": recipe_ingredients
             })
-        
+
         logger.info(f"find_information found {len(results)} recipes.")
         return json.dumps(results, indent=2)
 
     except Exception as e:
         logger.error(f"DB Query failed: {e}")
-        return json.dumps([{"error": f"Database query error: {e}"}])
+        return json.dumps([{"error": f"Database query error: {e}. LLM Instruction: Attempt the search again with a single, simple keyword."}])
     finally:
         conn.close()
-
 
 # =====================================================================
 # 🧠 SECTION 3: CONTEXT, MEMORY & STATEFUL NAVIGATION 
 # =====================================================================
 
-def save_user_profile(profile_data: str) -> str:
-    """Saves the user's dietary preferences, age, and physical metrics to long-term memory."""
+def save_user_profile(request: UserProfileRequest) -> str:
+    """
+    Saves the user's dietary preferences, age, and physical metrics to long-term memory.
+
+    Args:
+        request (UserProfileRequest): An object containing the JSON profile data string.
+
+    Returns:
+        str: A success confirmation message, or an error instruction for the LLM.
+    """
+    profile_data = request.profile_data
     logger.info(f"Tool Executing: save_user_profile | Data: {profile_data}")
+    
+    if not profile_data or len(profile_data) < 5:
+        return "Error: Profile data was empty or invalid. LLM Instruction: Please ask the user to provide their physical details and dietary preferences again before saving."
+
     # In a full deployment, this would write to a 'Users' table in the DB.
-    return "Profile saved successfully. You can rely on this data for future planning."
+    return "Profile saved successfully. LLM Instruction: You can now rely on this data for future planning. Proceed to the next step of the workflow."
 
 def stop_meal_planning(tool_context: ToolContext) -> str:
-    """Call this tool ONLY when the user says 'ok', 'done', or explicitly wants to finish/exit meal planning."""
+    """
+    Call this tool ONLY when the user says 'ok', 'done', or explicitly wants to finish/exit meal planning.
+
+    Args:
+        tool_context (ToolContext): Automatically injected context provided by the ADK framework.
+
+    Returns:
+        str: A final confirmation string acknowledging the end of the meal planning loop.
+    """
     logger.info("Tool Executing: stop_meal_planning | Escaping loop.")
     tool_context.actions.escalate = True
     tool_context.actions.skip_summarization = True
     return "Meal plan finalized and saved! Enjoy your meals!"
-
 
 # =====================================================================
 # 🤖 SECTION 4: SPECIALIZED MULTI-AGENT DEFINITIONS (ORCHESTRATION)
@@ -275,7 +342,6 @@ meal_planner_inner_agent = Agent(
         retry_options=types.HttpRetryOptions(attempts=3),
     ),
     instruction="""You are an expert AI Nutritionist and Meal Planner Assistant.
-    
     CRITICAL RULES:
     - You CANNOT build a meal plan without the user's specific physical details and preferences.
     - DO NOT hallucinate the user's weight, height, age, gender, or dietary restrictions.

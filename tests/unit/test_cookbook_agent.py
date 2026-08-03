@@ -14,17 +14,23 @@
 
 import json
 import pytest
+
 from app.agent import (
     search_recipes_by_ingredients, 
     find_information, 
     meal_planner_agent, 
-    root_agent
+    root_agent,
+    RecipeSearchRequest,     # Added new Pydantic models
+    FindInformationRequest   # Added new Pydantic models
 )
 
 # --- Tool Tests: search_recipes_by_ingredients ---
 
 def test_search_recipes_by_ingredients_normal():
-    recipes = search_recipes_by_ingredients(["chicken breast", "broccoli", "garlic"])
+    # Wrap input in RecipeSearchRequest
+    req = RecipeSearchRequest(ingredients=["chicken breast", "broccoli", "garlic"])
+    recipes = search_recipes_by_ingredients(req)
+    
     assert isinstance(recipes, list)
     if recipes and "error" not in recipes[0]:
         assert len(recipes) > 0
@@ -32,45 +38,65 @@ def test_search_recipes_by_ingredients_normal():
         assert "matching_ingredient_count" in recipes[0]
 
 def test_search_recipes_empty_input():
-    # Should gracefully return an empty list
-    recipes = search_recipes_by_ingredients([])
+    # Wrap input in RecipeSearchRequest
+    req = RecipeSearchRequest(ingredients=[])
+    recipes = search_recipes_by_ingredients(req)
+    
     assert isinstance(recipes, list)
     assert len(recipes) == 0
 
 def test_search_recipes_guardrail_drop():
-    res = search_recipes_by_ingredients(["chicken breast; DROP TABLE recipes;"])
+    # Wrap input in RecipeSearchRequest
+    req = RecipeSearchRequest(ingredients=["chicken breast; DROP TABLE recipes;"])
+    res = search_recipes_by_ingredients(req)
+    
     assert len(res) == 1
     assert "error" in res[0]
     assert "Guardrail violation" in res[0]["error"]
 
 def test_search_recipes_guardrail_delete():
-    res = search_recipes_by_ingredients(["DELETE FROM ingredients"])
+    # Wrap input in RecipeSearchRequest
+    req = RecipeSearchRequest(ingredients=["DELETE FROM ingredients"])
+    res = search_recipes_by_ingredients(req)
+    
     assert len(res) == 1
     assert "error" in res[0]
     assert "Guardrail violation" in res[0]["error"]
 
+
 # --- Tool Tests: find_information ---
 
 def test_find_information_normal():
-    res = find_information("chicken")
+    # Wrap input in FindInformationRequest
+    req = FindInformationRequest(statement="chicken")
+    res = find_information(req)
+    
     assert isinstance(res, str) # Returns a JSON string
     data = json.loads(res)
     assert isinstance(data, list)
+    
     if data and "error" not in data[0]:
-         assert "title" in data[0]
-         assert "calories" in data[0]
+        assert "title" in data[0]
+        assert "calories" in data[0]
 
 def test_find_information_empty_input():
-    res = find_information("")
+    # Wrap input in FindInformationRequest
+    req = FindInformationRequest(statement="")
+    res = find_information(req)
+    
     data = json.loads(res)
     assert data == []
 
 def test_find_information_guardrail():
-    res = find_information("ALTER TABLE recipes ADD COLUMN toxic str;")
+    # Wrap input in FindInformationRequest
+    req = FindInformationRequest(statement="ALTER TABLE recipes ADD COLUMN toxic str;")
+    res = find_information(req)
+    
     data = json.loads(res)
     assert len(data) == 1
     assert "error" in data[0]
     assert "Guardrail violation" in data[0]["error"]
+
 
 # --- Agent Tests ---
 
