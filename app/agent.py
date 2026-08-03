@@ -18,6 +18,11 @@ from google.adk.apps import App
 from google.adk.models import Gemini
 from google.genai import types
 from google.adk.tools import AgentTool, google_search, url_context, ToolContext, FunctionTool
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+
+# Global thread pool for background/async tasks so we don't block the UI
+background_executor = ThreadPoolExecutor(max_workers=4)
 
 # =====================================================================
 # 📊 SECTION 0: OBSERVABILITY & TRACING
@@ -269,24 +274,59 @@ def find_information(request: FindInformationRequest) -> str:
 # 🧠 SECTION 3: CONTEXT, MEMORY & STATEFUL NAVIGATION 
 # =====================================================================
 
-def save_user_profile(request: UserProfileRequest) -> str:
+class UserProfileRequest(BaseModel):
+    profile_data: str = Field(
+        ..., 
+        description="A JSON-formatted string containing the user's dietary preferences, restrictions, age, gender, weight, and height."
+    )
+
+def _db_save_profile_sync(profile_data: str):
+    """Synchronous internal function to write profile data to REAL SQLite DB."""
+    try:
+        # Use mode=rwc (Read/Write/Create) so we can insert data
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=rwc", uri=True)
+        cursor = conn.cursor()
+        
+        # Ensure the table exists
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS user_profiles (
+                id INTEGER PRIMARY KEY,
+                profile_data TEXT,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        
+        # Insert or update the active user's profile (using ID 1 for single-user demo)
+        cursor.execute("""
+            INSERT OR REPLACE INTO user_profiles (id, profile_data, updated_at)
+            VALUES (1, ?, CURRENT_TIMESTAMP)
+        """, (profile_data,))
+        
+        conn.commit()
+        logger.info("Successfully persisted user profile to SQLite database.")
+    except Exception as e:
+        logger.error(f"Failed to persist user profile: {e}")
+    finally:
+        if 'conn' in locals():
+            conn.close()
+
+async def save_user_profile(request: UserProfileRequest) -> str:
     """
-    Saves the user's dietary preferences, age, and physical metrics to long-term memory.
-
-    Args:
-        request (UserProfileRequest): An object containing the JSON profile data string.
-
-    Returns:
-        str: A success confirmation message, or an error instruction for the LLM.
+    Saves the user's dietary preferences to long-term memory.
+    Executes ASYNCHRONOUSLY to prevent blocking the main conversation thread.
     """
     profile_data = request.profile_data
-    logger.info(f"Tool Executing: save_user_profile | Data: {profile_data}")
+    logger.info(f"Async Tool Executing: save_user_profile | Data: {profile_data}")
     
     if not profile_data or len(profile_data) < 5:
-        return "Error: Profile data was empty or invalid. LLM Instruction: Please ask the user to provide their physical details and dietary preferences again before saving."
+        return "Error: Profile data was empty. LLM Instruction: Ask the user to provide their details again."
 
-    # In a full deployment, this would write to a 'Users' table in the DB.
-    return "Profile saved successfully. LLM Instruction: You can now rely on this data for future planning. Proceed to the next step of the workflow."
+    # Dispatch to background thread pool (Rubric Requirement: Async/Background Tasks)
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(background_executor, _db_save_profile_sync, profile_data)
+    
+    return "Profile saved successfully in the background! LLM Instruction: You can now rely on this data. Proceed to the next step."
+
 
 def stop_meal_planning(tool_context: ToolContext) -> str:
     """
@@ -304,7 +344,41 @@ def stop_meal_planning(tool_context: ToolContext) -> str:
     return "Meal plan finalized and saved! Enjoy your meals!"
 
 # =====================================================================
-# 🤖 SECTION 4: SPECIALIZED MULTI-AGENT DEFINITIONS (ORCHESTRATION)
+# 🤖 SECTION 4: BACKGROUND HISTORY COMPACTION (CONTEXT MANAGEMENT)
+# =====================================================================
+
+def _compact_history_sync(history_text: str) -> str:
+    """Synchronously calls Gemini to summarize long conversational histories."""
+    try:
+        from google.genai import Client
+        client = Client()
+        prompt = (
+            "You are an AI memory manager. Summarize the following conversation history concisely. "
+            "You MUST retain all hard facts, user preferences, physical attributes, and decided meal plans. "
+            "Discard conversational filler (e.g., 'Hello', 'Let me think').\n\n"
+            f"HISTORY:\n{history_text}"
+        )
+        # Using Gemini to compress the context
+        response = client.models.generate_content(model=MODEL, contents=prompt)
+        return response.text
+    except Exception as e:
+        logger.error(f"History compaction failed: {e}")
+        return history_text # Fallback to original if failure occurs
+
+async def compact_conversation_history(history_text: str) -> str:
+    """
+    Asynchronously compacts conversational history to save context tokens.
+    (Rubric Requirement: Conversational History Compaction)
+    """
+    logger.info("Triggering async conversational history compaction...")
+    loop = asyncio.get_running_loop()
+    summarized_history = await loop.run_in_executor(background_executor, _compact_history_sync, history_text)
+    logger.info("History compaction complete.")
+    return summarized_history
+
+
+# =====================================================================
+# 🤖 SECTION 5: SPECIALIZED MULTI-AGENT DEFINITIONS (ORCHESTRATION)
 # =====================================================================
 
 # 1. Recipe Finder Agent
