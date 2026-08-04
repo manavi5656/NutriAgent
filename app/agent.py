@@ -28,11 +28,67 @@ background_executor = ThreadPoolExecutor(max_workers=4)
 # 📊 SECTION 0: OBSERVABILITY & TRACING
 # =====================================================================
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+class StructuredJsonFormatter(logging.Formatter):
+    """Formats log records into strictly typed JSON for observability platforms."""
+    def format(self, record):
+        log_record = {
+            "timestamp": self.formatTime(record, self.datefmt),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+            "module": record.module,
+            "function": record.funcName,
+        }
+        if record.exc_info:
+            log_record["exception"] = self.formatException(record.exc_info)
+        return json.dumps(log_record)
+
+# Initialize Logger
 logger = logging.getLogger("CookbookApp")
+logger.setLevel(logging.INFO)
+
+# Remove default plain-text handlers and attach the JSON Formatter
+for handler in logger.handlers[:]:
+    logger.removeHandler(handler)
+
+json_handler = logging.StreamHandler()
+json_handler.setFormatter(StructuredJsonFormatter())
+logger.addHandler(json_handler)
+logger.propagate = False # Prevent double-logging to root
+
+def redact_pii_for_logs(text: str) -> str:
+    """Redacts emails, phone numbers, and physical metrics from logs."""
+    text = re.sub(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b', '[EMAIL_REDACTED]', text)
+    text = re.sub(r'\b\d{3}[-.\s]?\d{3}[-.\s]?\d{4}\b', '[PHONE_REDACTED]', text)
+    text = re.sub(r'\b\d{2,3}\s*(lbs|kg|cm)\b', '[METRIC_REDACTED]', text, flags=re.IGNORECASE)
+    text = re.sub(r'\b\d{1,2}\s*(years|yo|yrs)\b', '[AGE_REDACTED]', text, flags=re.IGNORECASE)
+    return text
+
+def anonymize_profile_for_storage(profile_json_str: str) -> str:
+    """
+    Strips direct identifiers (Name, Email) before saving to DB, 
+    but keeps macro-relevant data (diet, age, weight) intact for meal planning.
+    """
+    try:
+        data = json.loads(profile_json_str)
+        pii_keys = ['name', 'email', 'phone', 'address', 'ssn']
+        
+        def scrub(d):
+            if isinstance(d, dict):
+                for k in list(d.keys()):
+                    if any(pii in k.lower() for pii in pii_keys):
+                        d[k] = "[ANONYMIZED]"
+                    else:
+                        scrub(d[k])
+            elif isinstance(d, list):
+                for item in d:
+                    scrub(item)
+                    
+        scrub(data)
+        return json.dumps(data)
+    except json.JSONDecodeError:
+        return redact_pii_for_logs(profile_json_str) # Fallback
+
 
 # =====================================================================
 # 🏗️ SECTION 1: INFRASTRUCTURE & CI/CD
@@ -92,7 +148,8 @@ def search_recipes_by_ingredients(request: RecipeSearchRequest) -> list[dict]:
                     with instructions for the LLM on how to recover.
     """
     ingredients = request.ingredients
-    logger.info(f"Tool Executing: search_recipes_by_ingredients | Inputs: {ingredients}")
+    safe_ingredients = [redact_pii_for_logs(ing) for ing in ingredients]
+    logger.info(f"Tool Executing: search_recipes_by_ingredients | Inputs: {safe_ingredients}")
 
     if not ingredients:
         return []
@@ -192,7 +249,8 @@ def find_information(request: FindInformationRequest) -> str:
              returns a JSON string containing an error message and LLM recovery instructions.
     """
     statement = request.statement
-    logger.info(f"Tool Executing: find_information | Input: {statement}")
+    safe_statement = redact_pii_for_logs(statement)
+    logger.info(f"Tool Executing: find_information | Input: {safe_statement}")
 
     if not statement:
         return json.dumps([])
@@ -282,12 +340,13 @@ class UserProfileRequest(BaseModel):
 
 def _db_save_profile_sync(profile_data: str):
     """Synchronous internal function to write profile data to REAL SQLite DB."""
+    
+    # FIX: Anonymize the data before storing it in the database!
+    safe_profile_data = anonymize_profile_for_storage(profile_data)
+    
     try:
-        # Use mode=rwc (Read/Write/Create) so we can insert data
         conn = sqlite3.connect(f"file:{DB_PATH}?mode=rwc", uri=True)
         cursor = conn.cursor()
-        
-        # Ensure the table exists
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS user_profiles (
                 id INTEGER PRIMARY KEY,
@@ -296,14 +355,14 @@ def _db_save_profile_sync(profile_data: str):
             )
         """)
         
-        # Insert or update the active user's profile (using ID 1 for single-user demo)
+        # FIX: Insert the safe_profile_data, not the raw profile_data
         cursor.execute("""
             INSERT OR REPLACE INTO user_profiles (id, profile_data, updated_at)
             VALUES (1, ?, CURRENT_TIMESTAMP)
-        """, (profile_data,))
+        """, (safe_profile_data,))
         
         conn.commit()
-        logger.info("Successfully persisted user profile to SQLite database.")
+        logger.info("Successfully persisted anonymized user profile to SQLite database.")
     except Exception as e:
         logger.error(f"Failed to persist user profile: {e}")
     finally:
@@ -316,7 +375,8 @@ async def save_user_profile(request: UserProfileRequest) -> str:
     Executes ASYNCHRONOUSLY to prevent blocking the main conversation thread.
     """
     profile_data = request.profile_data
-    logger.info(f"Async Tool Executing: save_user_profile | Data: {profile_data}")
+    safe_log_data = redact_pii_for_logs(profile_data)
+    logger.info(f"Async Tool Executing: save_user_profile | Data: {safe_log_data}")
     
     if not profile_data or len(profile_data) < 5:
         return "Error: Profile data was empty. LLM Instruction: Ask the user to provide their details again."
